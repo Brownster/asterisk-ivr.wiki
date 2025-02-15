@@ -1,95 +1,98 @@
-attempt to make step-by-step guide to set up and test your LLM-integrated IVR system with FreePBX:
+Step-by-Step Guide to Deploy LLM-Integrated IVR on FreePBX with Debian
 1. Prerequisites
 
     FreePBX Instance (Fresh or Existing)
-
-        Recommended OS: CentOS 7+/Ubuntu 20.04+
-
-        Asterisk Version: 16+
-
-        Enabled AGI module (res_agi)
+        OS: Debian 11/12
+        Asterisk Version: 18+ (Install using official instructions)
+        Enabled AGI Module: res_agi
 
     Dependencies:
-
-        Python 3.8+
-
-        MySQL/MariaDB
-
+        Python: 3.8+ (Use deadsnakes PPA if needed)
+        MariaDB Server
         Redis Server
-
-        LLM API Access (OpenAI/etc)
+        LLM API Key: (e.g., OpenAI)
 
 2. Installation Steps
-2.1. Prepare FreePBX Environment
+2.1. Prepare the Debian Environment
+
+# Update system
+sudo apt update && sudo apt upgrade -y
 
 # Install system dependencies
-sudo yum install -y python3-devel gcc redhat-rpm-config  # CentOS
-sudo apt install -y python3-dev build-essential          # Ubuntu
+sudo apt install -y python3-dev python3-venv build-essential libmariadb-dev redis-server git
 
-# Install Redis
-sudo yum install -y redis || sudo apt install -y redis-server
+# Start and enable Redis
 sudo systemctl enable --now redis
-
-# Install MySQL development headers
-sudo yum install -y mariadb-devel || sudo apt install -y libmariadb-dev
 
 2.2. Deploy Your IVR Code
 
-# Clone your repository
+# Create deployment directory and clone repository
 sudo mkdir -p /opt/ivr && cd /opt/ivr
 sudo git clone https://your-repo.com/ivr-system.git .
 sudo chown -R asterisk:asterisk .
 
-# Install Python requirements
+# Create Python virtual environment as the Asterisk user and install requirements
 sudo -u asterisk python3 -m venv venv
 sudo -u asterisk ./venv/bin/pip install -r requirements.txt
 
 2.3. Configure FreePBX
+AGI Script Setup
 
-    AGI Script Setup
-    bash
-    Copy
+# Create the AGI directory if it doesn't exist
+sudo mkdir -p /var/lib/asterisk/agi-bin/ivr
 
-    # Create AGI directory
-    sudo mkdir /var/lib/asterisk/agi-bin/ivr
-    sudo cp src/ivr/agi_handler.py /var/lib/asterisk/agi-bin/ivr/
-    sudo chmod 755 /var/lib/asterisk/agi-bin/ivr/agi_handler.py
+# Copy the AGI handler script
+sudo cp /opt/ivr/src/ivr/agi_handler.py /var/lib/asterisk/agi-bin/ivr/
+sudo chown asterisk:asterisk /var/lib/asterisk/agi-bin/ivr/agi_handler.py
+sudo chmod 755 /var/lib/asterisk/agi-bin/ivr/agi_handler.py
 
-    Dialplan Configuration (FreePBX GUI)
+Dialplan Configuration (Using FreePBX GUI)
 
-        Create new Inbound Route:
+    Create a new Inbound Route.
+    Set the Destination to Custom App.
+    In Custom App Settings, set:
 
-            Destination: Custom App
-
-            Custom App Settings:
-            Copy
-
-            AGI(agi://127.0.0.1/ivr/agi_handler.py)
+    AGI(agi://127.0.0.1/ivr/agi_handler.py)
 
 3. Database Setup
+3.1. Secure MariaDB Installation (if new)
 
-# Create database
+sudo mysql_secure_installation
+
+3.2. Create Database and User
+
 sudo mysql -u root -p
+
+Then execute the following SQL commands:
+
 CREATE DATABASE freepbx_llm;
 CREATE USER 'ivr_user'@'localhost' IDENTIFIED BY 'secure_password';
 GRANT ALL PRIVILEGES ON freepbx_llm.* TO 'ivr_user'@'localhost';
 FLUSH PRIVILEGES;
+EXIT;
 
-# Run migrations
+3.3. Run Migrations
+
 cd /opt/ivr
 sudo -u asterisk ./venv/bin/alembic upgrade head
 
 4. Configuration Files
 4.1. Environment Variables
 
-# /etc/sysconfig/ivr (CentOS) or /etc/default/ivr (Ubuntu)
-LLM_API_KEY="sk-your-key"
-DB_PASSWORD="secure_password"
-REDIS_PASSWORD="redis-pass"
+Create a file (e.g., /etc/default/ivr):
 
-4.2. YAML Configs
+sudo nano /etc/default/ivr
 
-# config/db_config.yml
+Add the following lines:
+
+export LLM_API_KEY="sk-your-key"
+export SESSION_KEY="$(python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+export DB_PASSWORD="secure_password"
+export REDIS_PASSWORD="redis-pass"
+export LOG_LEVEL="INFO"
+
+4.2. Database Configuration (config/db_config.yml)
+
 database:
   dialect: mysql
   driver: pymysql
@@ -98,122 +101,131 @@ database:
   host: localhost
   port: 3306
   database_name: freepbx_llm
+  ssl: true  # Enable if using SSL
 
 5. Component Testing
 5.1. Manual AGI Test
 
 sudo -u asterisk ./venv/bin/python -m asterisk.agi /opt/ivr/src/ivr/agi_handler.py
 
-5.2. Database Test
+5.2. Database Connection Test
 
 from db.db import Database
 db = Database()
-print(db.get_caller("+1234567890"))  # Should return None for new numbers
+print(db.get_caller("+1234567890"))  # Should return None initially
 
 5.3. LLM API Test
 
 from llm.llm_client import LLMClient
 client = LLMClient()
-print(client.get_response({"current_input": "Test"}))
+response = client.get_response({
+    "current_input": "Test", 
+    "caller_id": "+1234567890",
+    "chat_history": []
+})
+print(response)
 
 6. FreePBX Integration Testing
 6.1. Basic Call Flow Test
 
-    Call your FreePBX number
+    Make a Test Call: Dial your FreePBX number.
 
-    Check Asterisk CLI:
-    bash
-    Copy
+    Monitor Asterisk CLI:
 
-    sudo asterisk -rvvvvv
-    # Monitor AGI execution
-    agi set debug on
+sudo journalctl -u asterisk -f
 
-    Verify in MySQL:
-    sql
-    Copy
+Verify Database Entries:
 
-    SELECT * FROM chat_history WHERE caller_cli LIKE '%your_caller_id%';
+    SELECT * FROM freepbx_llm.chat_history;
 
 6.2. Scenario Testing
 
-    Test Case 1: Known caller with history
+    Rate Limiting Check:
 
-    Test Case 2: New caller with multiple retries
+    redis-cli KEYS "ratelimit:*"
 
-    Test Case 3: Rate limiting verification
-    bash
-    Copy
+7. Monitoring & Logging
+7.1. Log Management
 
-    redis-cli KEYS "ratelimit:*"  # Check rate limit counters
+View structured logs:
 
-7. Monitoring Setup
-7.1. Log Monitoring
-
-# Tail application logs
-sudo journalctl -u ivr -f
-
-# Structured logs example
-{
-  "timestamp": "2024-02-15T14:23:01Z",
-  "severity": "INFO",
-  "name": "ivr.agi_handler",
-  "message": "Handling call ABC123 from +1555123456"
-}
+sudo journalctl -u asterisk -o json-pretty
 
 7.2. Prometheus Metrics
 
-    Access metrics at http://your-server:9100/metrics
+Access metrics at:
 
-    Key Metrics:
+http://<server-ip>:9100/metrics
 
-        llm_requests_total
+Key metrics to monitor:
 
-        call_duration_seconds
+    llm_requests_total{status="success"}
+    call_duration_seconds_bucket
+    state_transitions_total
 
-        state_transitions_total
-
-8. Troubleshooting Checklist
+8. Troubleshooting
+8.1. Common Issues
 
     AGI Permissions:
 
-    ls -l /var/lib/asterisk/agi-bin/ivr/agi_handler.py
-    # Should be owned by asterisk:asterisk and 755
+sudo ls -l /var/lib/asterisk/agi-bin/ivr/agi_handler.py
 
-    Database Connectivity:
+Ensure the file is owned by asterisk:asterisk and set to 755.
+
+Database Connection Issues:
 
     sudo -u asterisk mysql -u ivr_user -p freepbx_llm
 
-    Real-time Debugging:
+8.2. Real-Time Debugging
 
-    sudo asterisk -rvvvvv
-    agi set verbose 5
+sudo asterisk -rvvvvv
+agi set verbose 5
 
-9. Advanced Testing
-9.1. Load Testing
+9. Advanced Setup
+9.1. Load Testing with SIPp
 
-# Install SIPp
-sudo yum install -y sipp || sudo apt install -y sipp
-
-# Run basic load test
+sudo apt install -y sipp
+# Replace 192.168.1.100 with your PBX IP
 sipp -sn uac 192.168.1.100 -d 5000 -r 10 -l 20
 
-9.2. Failover Testing
+9.2. SSL Configuration for MariaDB/Redis
 
-    Simulate LLM API outage
+Generate SSL certificates and update your YAML config accordingly:
 
-    Verify fallback to canned responses
+# config/db_config.yml
+database:
+  ssl_ca: /etc/ssl/certs/ca-cert.pem
+  ssl_cert: /etc/ssl/certs/client-cert.pem
+  ssl_key: /etc/ssl/certs/client-key.pem
 
-    Check circuit breaker metrics
+10. Deployment Checklist
 
-10. Final Deployment Checklist
+    Validate SSL Certificates: For DB/Redis.
 
-    Validate SSL configuration for DB/Redis
+    Test Failover: Verify fallback to canned responses.
 
-    Test backup/restore procedure
+    Configure Log Rotation:
 
-    Configure log rotation
+    Create /etc/logrotate.d/ivr:
 
-    Set up monitoring alerts
+sudo nano /etc/logrotate.d/ivr
 
-    Document API rate limits
+Add appropriate logrotate configuration.
+
+Firewall: Set rules to allow Prometheus on port 9100.
+
+Final Checks:
+
+    Backup/restore procedures.
+    Monitor systemd services:
+
+        sudo systemctl status asterisk redis
+
+Final Notes
+
+    Test in a Staging Environment: Always verify before deploying to production.
+    Session Encryption: Use the generated SESSION_KEY for security.
+    Monitor: Keep an eye on system logs and Prometheus metrics.
+    Documentation: Ensure you document API rate limits and compliance requirements.
+
+Happy deploying and enjoy your intelligent IVR system! If you run into issues or have improvements, feel free to contribute or reach out.
